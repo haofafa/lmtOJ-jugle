@@ -1,0 +1,153 @@
+name: OJ Judge
+
+on:
+  workflow_dispatch:
+    inputs:
+      submission_id:
+        description: '提交ID'
+        required: true
+      language:
+        description: '语言'
+        required: true
+      code:
+        description: 'Base64编码的代码'
+        required: true
+      test_data:
+        description: 'Base64编码的测试数据 JSON'
+        required: true
+      callback_url:
+        description: '回调地址'
+        required: true
+
+jobs:
+  judge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: 解码输入
+        run: |
+          echo "${{ github.event.inputs.code }}" | base64 -d > code
+          echo "${{ github.event.inputs.test_data }}" | base64 -d > tests.json
+
+      - name: 编译运行并判题
+        id: run
+        run: |
+          LANGUAGE="${{ github.event.inputs.language }}"
+          SUBMISSION_ID="${{ github.event.inputs.submission_id }}"
+          CALLBACK_URL="${{ github.event.inputs.callback_url }}"
+
+          # 读取测试数据
+          TESTS=$(cat tests.json)
+
+          # 编译
+          COMPILE_ERROR=""
+          if [ "$LANGUAGE" = "cpp" ]; then
+            g++ -std=c++11 -O2 -o program code 2> compile_error.txt || {
+              COMPILE_ERROR=$(cat compile_error.txt)
+            }
+          elif [ "$LANGUAGE" = "c" ]; then
+            gcc -std=c11 -O2 -o program code 2> compile_error.txt || {
+              COMPILE_ERROR=$(cat compile_error.txt)
+            }
+          elif [ "$LANGUAGE" = "python" ]; then
+            # Python 不需要编译，直接复制代码为 program.py
+            cp code program.py
+            chmod +x program.py
+          elif [ "$LANGUAGE" = "java" ]; then
+            # Java 编译
+            mv code Main.java
+            javac Main.java 2> compile_error.txt || {
+              COMPILE_ERROR=$(cat compile_error.txt)
+            }
+            if [ -z "$COMPILE_ERROR" ]; then
+              echo '#!/bin/bash' > program
+              echo 'java Main' >> program
+              chmod +x program
+            fi
+          else
+            echo "Unknown language: $LANGUAGE"
+            exit 1
+          fi
+
+          # 如果有编译错误，直接返回结果
+          if [ -n "$COMPILE_ERROR" ]; then
+            RESULT_JSON=$(jq -n \
+              --arg status "Compile Error" \
+              --argjson score 0 \
+              --arg detail "$COMPILE_ERROR" \
+              '{status: $status, score: $score, detail: $detail}')
+            curl -s -X POST "$CALLBACK_URL" \
+              -H "Content-Type: application/json" \
+              -d "{\"submission_id\":$SUBMISSION_ID,\"result\":$RESULT_JSON}"
+            exit 0
+          fi
+
+          # 运行测试
+          TOTAL_TESTS=$(echo "$TESTS" | jq '. | length')
+          PASSED=0
+          DETAILS=""
+          TOTAL_TIME=0
+
+          for i in $(seq 0 $((TOTAL_TESTS - 1))); do
+            INPUT=$(echo "$TESTS" | jq -r ".[$i].input")
+            EXPECTED=$(echo "$TESTS" | jq -r ".[$i].output")
+
+            # 创建输入文件
+            echo "$INPUT" > input.txt
+
+            # 计时运行
+            START_TIME=$(date +%s%3N)
+            if [ "$LANGUAGE" = "cpp" ] || [ "$LANGUAGE" = "c" ]; then
+              timeout 5s ./program < input.txt > output.txt 2> error.txt
+              EXIT_CODE=$?
+            elif [ "$LANGUAGE" = "python" ]; then
+              timeout 5s python3 program.py < input.txt > output.txt 2> error.txt
+              EXIT_CODE=$?
+            elif [ "$LANGUAGE" = "java" ]; then
+              timeout 5s java Main < input.txt > output.txt 2> error.txt
+              EXIT_CODE=$?
+            fi
+            END_TIME=$(date +%s%3N)
+            ELAPSED=$((END_TIME - START_TIME))
+            TOTAL_TIME=$((TOTAL_TIME + ELAPSED))
+
+            ACTUAL=$(cat output.txt 2>/dev/null | sed 's/[[:space:]]*$//')
+            EXPECTED=$(echo "$EXPECTED" | sed 's/[[:space:]]*$//')
+
+            if [ $EXIT_CODE -eq 124 ]; then
+              STATUS="Time Limit Exceeded"
+              DETAILS="$DETAILS\nTest $((i+1)): TLE"
+            elif [ $EXIT_CODE -ne 0 ]; then
+              STATUS="Runtime Error"
+              DETAILS="$DETAILS\nTest $((i+1)): RE (exit code $EXIT_CODE)"
+              if [ -s error.txt ]; then
+                DETAILS="$DETAILS - $(cat error.txt)"
+              fi
+            elif [ "$ACTUAL" = "$EXPECTED" ]; then
+              STATUS="Accepted"
+              PASSED=$((PASSED + 1))
+              DETAILS="$DETAILS\nTest $((i+1)): AC (${ELAPSED}ms)"
+            else
+              STATUS="Wrong Answer"
+              DETAILS="$DETAILS\nTest $((i+1)): WA (expected '$EXPECTED', got '$ACTUAL')"
+            fi
+
+            # 如果已经失败，且不是最后一个测试，可以继续（根据需要可以 break）
+          done
+
+          SCORE=$(( PASSED * 100 / TOTAL_TESTS ))
+          TIME_AVG=$(( TOTAL_TIME / TOTAL_TESTS ))
+
+          # 构建结果JSON
+          RESULT_JSON=$(jq -n \
+            --arg status "$STATUS" \
+            --argjson score $SCORE \
+            --argjson time $TIME_AVG \
+            --arg detail "$(echo -e "$DETAILS" | tail -n +2)" \
+            '{status: $status, score: $score, time_used: $time, detail: $detail}')
+
+          # 回调服务器
+          curl -s -X POST "$CALLBACK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{\"submission_id\":$SUBMISSION_ID,\"result\":$RESULT_JSON}"
